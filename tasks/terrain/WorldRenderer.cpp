@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <span>
@@ -22,6 +23,7 @@ constexpr uint32_t GridCells = 256;
 constexpr uint32_t HeightMapSize = 1024;
 constexpr uint32_t MaterialSize = 64;
 constexpr uint32_t MaterialCount = 4;
+constexpr uint32_t MaterialMipLevels = std::bit_width(MaterialSize);
 
 float randomValue(uint32_t x, uint32_t y, uint32_t layer)
 {
@@ -37,6 +39,47 @@ std::span<const std::byte> asBytes(const std::vector<uint8_t>& data)
     reinterpret_cast<const std::byte*>(data.data()),
     data.size(),
   };
+}
+
+void generateMaterialMipmaps(vk::CommandBuffer commands, const etna::Image& image)
+{
+  for (uint32_t mip = 1; mip < MaterialMipLevels; ++mip)
+  {
+    etna::set_state(
+      commands,
+      image.get(),
+      vk::PipelineStageFlagBits2::eBlit,
+      vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+      vk::ImageLayout::eGeneral,
+      vk::ImageAspectFlagBits::eColor,
+      ForceSetState::eTrue);
+    etna::flush_barriers(commands);
+
+    const auto size = static_cast<int32_t>(MaterialSize >> mip);
+    const vk::ImageBlit region{
+      .srcSubresource = {vk::ImageAspectFlagBits::eColor, mip - 1, 0, MaterialCount},
+      .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{size * 2, size * 2, 1}},
+      .dstSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, MaterialCount},
+      .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{size, size, 1}},
+    };
+    commands.blitImage(
+      image.get(),
+      vk::ImageLayout::eGeneral,
+      image.get(),
+      vk::ImageLayout::eGeneral,
+      1,
+      &region,
+      vk::Filter::eLinear);
+  }
+
+  etna::set_state(
+    commands,
+    image.get(),
+    vk::PipelineStageFlagBits2::eFragmentShader,
+    vk::AccessFlagBits2::eShaderSampledRead,
+    vk::ImageLayout::eShaderReadOnlyOptimal,
+    vk::ImageAspectFlagBits::eColor);
+  etna::flush_barriers(commands);
 }
 }
 
@@ -144,26 +187,31 @@ void WorldRenderer::createGrid()
 void WorldRenderer::createMaterialTextures()
 {
   auto& context = etna::get_context();
+  constexpr auto usage = vk::ImageUsageFlagBits::eTransferSrc |
+    vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
   albedoMaps = context.createImage(etna::Image::CreateInfo{
     .extent = vk::Extent3D{MaterialSize, MaterialSize, 1},
     .name = "terrain_albedo_maps",
     .format = vk::Format::eR8G8B8A8Srgb,
-    .imageUsage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+    .imageUsage = usage,
     .layers = MaterialCount,
+    .mipLevels = MaterialMipLevels,
   });
   roughnessMaps = context.createImage(etna::Image::CreateInfo{
     .extent = vk::Extent3D{MaterialSize, MaterialSize, 1},
     .name = "terrain_roughness_maps",
     .format = vk::Format::eR8Unorm,
-    .imageUsage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+    .imageUsage = usage,
     .layers = MaterialCount,
+    .mipLevels = MaterialMipLevels,
   });
   detailHeightMaps = context.createImage(etna::Image::CreateInfo{
     .extent = vk::Extent3D{MaterialSize, MaterialSize, 1},
     .name = "terrain_detail_height_maps",
     .format = vk::Format::eR8Unorm,
-    .imageUsage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+    .imageUsage = usage,
     .layers = MaterialCount,
+    .mipLevels = MaterialMipLevels,
   });
 
   constexpr std::array<glm::vec3, MaterialCount> colors{
@@ -211,6 +259,14 @@ void WorldRenderer::createMaterialTextures()
     transfer.uploadImage(*commands, roughnessMaps, 0, layer, asBytes(rough));
     transfer.uploadImage(*commands, detailHeightMaps, 0, layer, asBytes(height));
   }
+
+  auto commandBuffer = commands->start();
+  ETNA_CHECK_VK_RESULT(commandBuffer.begin(vk::CommandBufferBeginInfo{}));
+  generateMaterialMipmaps(commandBuffer, albedoMaps);
+  generateMaterialMipmaps(commandBuffer, roughnessMaps);
+  generateMaterialMipmaps(commandBuffer, detailHeightMaps);
+  ETNA_CHECK_VK_RESULT(commandBuffer.end());
+  commands->submitAndWait(commandBuffer);
 }
 
 void WorldRenderer::loadShaders()
