@@ -49,6 +49,51 @@ std::span<const std::byte> asBytes(const std::vector<uint8_t>& data)
   };
 }
 
+void generateRockMipmaps(vk::CommandBuffer commandBuffer, const etna::Image& image)
+{
+  const auto extent = image.getExtent();
+  vk::Offset3D sourceSize{static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
+
+  for (uint32_t mip = 1; mip < image.getMipLevelCount(); ++mip)
+  {
+    etna::set_state(
+      commandBuffer,
+      image.get(),
+      vk::PipelineStageFlagBits2::eBlit,
+      vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+      vk::ImageLayout::eGeneral,
+      vk::ImageAspectFlagBits::eColor,
+      ForceSetState::eTrue);
+    etna::flush_barriers(commandBuffer);
+
+    const vk::Offset3D targetSize{
+      std::max(1, sourceSize.x / 2), std::max(1, sourceSize.y / 2), 1};
+    const vk::ImageBlit region{
+      .srcSubresource = {vk::ImageAspectFlagBits::eColor, mip - 1, 0, 1},
+      .srcOffsets = std::array{vk::Offset3D{}, sourceSize},
+      .dstSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
+      .dstOffsets = std::array{vk::Offset3D{}, targetSize},
+    };
+    commandBuffer.blitImage(
+      image.get(),
+      vk::ImageLayout::eGeneral,
+      image.get(),
+      vk::ImageLayout::eGeneral,
+      1,
+      &region,
+      vk::Filter::eLinear);
+    sourceSize = targetSize;
+  }
+
+  etna::set_state(
+    commandBuffer,
+    image.get(),
+    vk::PipelineStageFlagBits2::eFragmentShader,
+    vk::AccessFlagBits2::eShaderSampledRead,
+    vk::ImageLayout::eShaderReadOnlyOptimal,
+    vk::ImageAspectFlagBits::eColor);
+}
+
 uint32_t hashBits(int x, int y, uint32_t salt)
 {
   uint32_t value = static_cast<uint32_t>(x) * 374761393u;
@@ -442,12 +487,15 @@ void WorldRenderer::loadRockModel(uint32_t modelIndex, const std::filesystem::pa
                          vk::Format format,
                          const char* name) {
     std::vector<uint8_t> pixels = rgbaPixels(image);
+    const vk::Extent3D extent{
+      static_cast<uint32_t>(image.width), static_cast<uint32_t>(image.height), 1};
     etna::Image texture = context.createImage(etna::Image::CreateInfo{
-      .extent = vk::Extent3D{
-        static_cast<uint32_t>(image.width), static_cast<uint32_t>(image.height), 1},
+      .extent = extent,
       .name = name,
       .format = format,
-      .imageUsage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+      .imageUsage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+        vk::ImageUsageFlagBits::eSampled,
+      .mipLevels = static_cast<std::size_t>(std::bit_width(std::max(extent.width, extent.height))),
     });
     transfer.uploadImage(*commands, texture, 0, 0, asBytes(pixels));
     return texture;
@@ -465,6 +513,16 @@ void WorldRenderer::loadRockModel(uint32_t modelIndex, const std::filesystem::pa
     imageForTexture(armTexture),
     vk::Format::eR8G8B8A8Unorm,
     modelIndex == 0 ? "boulder_arm" : "rock_arm");
+
+  const auto commandBuffer = commands->start();
+  ETNA_CHECK_VK_RESULT(commandBuffer.begin(vk::CommandBufferBeginInfo{}));
+  generateRockMipmaps(commandBuffer, model.albedo);
+  generateRockMipmaps(commandBuffer, model.normal);
+  generateRockMipmaps(commandBuffer, model.arm);
+  etna::flush_barriers(commandBuffer);
+  ETNA_CHECK_VK_RESULT(commandBuffer.end());
+  commands->submitAndWait(commandBuffer);
+
   model.indexCount = static_cast<uint32_t>(indices.size());
   model.minY = minY;
   model.normalizationScale = 1.0f / std::max(maxY - minY, 0.001f);
@@ -553,7 +611,6 @@ void WorldRenderer::update(const FramePacket& packet)
   float aspect = static_cast<float>(resolution.x) / static_cast<float>(resolution.y);
   uniforms.projView = packet.camera.projTm(aspect) * packet.camera.viewTm();
   uniforms.cameraPosition = glm::vec4(packet.camera.position, 1.0f);
-  updateVisibleRocks();
 }
 
 float WorldRenderer::sampleTerrainHeight(float worldX, float worldZ) const
@@ -701,17 +758,20 @@ void WorldRenderer::updateVisibleRocks()
 void WorldRenderer::drawGui()
 {
   ImGui::Begin("Instanced rocks");
-  ImGui::SliderFloat("Frequency", &noise.frequency, 0.5f, 8.0f);
-  ImGui::SliderInt("Octaves", &noise.octaves, 1, 10);
-  ImGui::SliderFloat("Lacunarity", &noise.lacunarity, 1.2f, 3.5f);
-  ImGui::SliderFloat("Gain", &noise.gain, 0.2f, 0.8f);
-  ImGui::SliderInt("Seed", &noise.seed, 0, 1000);
-  ImGui::SliderFloat("Island radius", &noise.radius, 0.2f, 0.9f);
-  ImGui::SliderFloat("Island falloff", &noise.falloff, 0.05f, 0.8f);
-  ImGui::SliderFloat("Sea level", &noise.seaLevel, 0.0f, 0.6f);
+  ImGui::SliderFloat("Frequency", &pendingNoise.frequency, 0.5f, 8.0f);
+  ImGui::SliderInt("Octaves", &pendingNoise.octaves, 1, 10);
+  ImGui::SliderFloat("Lacunarity", &pendingNoise.lacunarity, 1.2f, 3.5f);
+  ImGui::SliderFloat("Gain", &pendingNoise.gain, 0.2f, 0.8f);
+  ImGui::SliderInt("Seed", &pendingNoise.seed, 0, 1000);
+  ImGui::SliderFloat("Island radius", &pendingNoise.radius, 0.2f, 0.9f);
+  ImGui::SliderFloat("Island falloff", &pendingNoise.falloff, 0.05f, 0.8f);
+  ImGui::SliderFloat("Sea level", &pendingNoise.seaLevel, 0.0f, 0.6f);
 
   if (ImGui::Button("Regenerate"))
+  {
+    noise = pendingNoise;
     regenerate = true;
+  }
 
   ImGui::Separator();
   ImGui::SliderFloat("Height", &uniforms.terrainParams.y, 2.0f, 30.0f);
@@ -734,6 +794,7 @@ void WorldRenderer::drawGui()
   ImGui::SliderFloat("Minimum rock size", &rockSettings.minScale, 0.2f, 2.5f);
   ImGui::SliderFloat("Maximum rock size", &rockSettings.maxScale, 0.3f, 4.0f);
   rockSettings.maxScale = std::max(rockSettings.maxScale, rockSettings.minScale);
+  updateVisibleRocks();
   ImGui::Text(
     "Visible: %zu boulders, %zu rocks",
     visibleRocks[0].size(),
@@ -807,6 +868,8 @@ void WorldRenderer::render(
           materialSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal, arrayView)},
     });
 
+  const auto rockSets = prepareRockDescriptorSets(commandBuffer, currentUniformBuffer);
+
   etna::RenderTargetState renderTargets(
     commandBuffer,
     {{0, 0}, {resolution.x, resolution.y}},
@@ -827,14 +890,36 @@ void WorldRenderer::render(
   commandBuffer.bindVertexBuffers(0, {vertexBuffer.get()}, {0});
   commandBuffer.bindIndexBuffer(indexBuffer.get(), 0, vk::IndexType::eUint32);
   commandBuffer.drawIndexed(indexCount, 1, 0, 0, 0);
-  renderRocks(commandBuffer, currentUniformBuffer);
+
+  commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, rockPipeline.getVkPipeline());
+  for (uint32_t modelIndex = 0; modelIndex < rockModels.size(); ++modelIndex)
+  {
+    if (!rockSets[modelIndex])
+      continue;
+
+    const RockModel& model = rockModels[modelIndex];
+    commandBuffer.bindDescriptorSets(
+      vk::PipelineBindPoint::eGraphics,
+      rockPipeline.getVkPipelineLayout(),
+      0,
+      {rockSets[modelIndex]},
+      {});
+    commandBuffer.bindVertexBuffers(0, {model.vertexBuffer.get()}, {0});
+    commandBuffer.bindIndexBuffer(model.indexBuffer.get(), 0, vk::IndexType::eUint32);
+    commandBuffer.drawIndexed(
+      model.indexCount,
+      static_cast<uint32_t>(visibleRocks[modelIndex].size()),
+      0,
+      0,
+      0);
+  }
 }
 
-void WorldRenderer::renderRocks(
+std::array<vk::DescriptorSet, 2> WorldRenderer::prepareRockDescriptorSets(
   vk::CommandBuffer commandBuffer, const etna::Buffer& currentUniformBuffer)
 {
   const auto program = etna::get_shader_program("rock_surface");
-  commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, rockPipeline.getVkPipeline());
+  std::array<vk::DescriptorSet, 2> sets{};
 
   for (uint32_t modelIndex = 0; modelIndex < rockModels.size(); ++modelIndex)
   {
@@ -848,7 +933,7 @@ void WorldRenderer::renderRocks(
       instances.data(),
       instances.size() * sizeof(RockInstance));
 
-    RockModel& model = rockModels[modelIndex];
+    const RockModel& model = rockModels[modelIndex];
     auto set = etna::create_descriptor_set(
       program.getDescriptorLayoutId(0),
       commandBuffer,
@@ -865,21 +950,7 @@ void WorldRenderer::renderRocks(
           model.arm.genBinding(rockSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
         etna::Binding{4, instanceBuffer.genBinding()},
       });
-
-    commandBuffer.bindDescriptorSets(
-      vk::PipelineBindPoint::eGraphics,
-      rockPipeline.getVkPipelineLayout(),
-      0,
-      {set.getVkSet()},
-      {});
-    etna::flush_barriers(commandBuffer);
-    commandBuffer.bindVertexBuffers(0, {model.vertexBuffer.get()}, {0});
-    commandBuffer.bindIndexBuffer(model.indexBuffer.get(), 0, vk::IndexType::eUint32);
-    commandBuffer.drawIndexed(
-      model.indexCount,
-      static_cast<uint32_t>(instances.size()),
-      0,
-      0,
-      0);
+    sets[modelIndex] = set.getVkSet();
   }
+  return sets;
 }

@@ -97,13 +97,15 @@ private:
   void updateVisibleRocks();
   float sampleTerrainHeight(float worldX, float worldZ) const;
   bool isInsideFrustum(const glm::vec3& position) const;
-  void renderRocks(vk::CommandBuffer commandBuffer, const etna::Buffer& currentUniformBuffer);
+  std::array<vk::DescriptorSet, 2> prepareRockDescriptorSets(
+    vk::CommandBuffer commandBuffer, const etna::Buffer& currentUniformBuffer);
 
   bool initialized = false;
   bool regenerate = true;
   uint32_t indexCount = 0;
   glm::uvec2 resolution{};
   NoiseParams noise;
+  NoiseParams pendingNoise;
   Uniforms uniforms;
   RockSettings rockSettings;
   std::array<RockModel, 2> rockModels;
